@@ -2,43 +2,74 @@ require 'net/http'
 require 'json'
 
 module Ibanomat
-  class ResourceNotFoundError < RuntimeError
+  # Inherits from RuntimeError to stay compatible with older versions
+  class Error < RuntimeError
   end
 
-  URL = 'https://www.sparkasse.de/bin/servlets/sparkasse/iban'
+  class ResourceNotFoundError < Error
+  end
+
+  URL = 'https://www.sparkasse.de/api/calculations/iban'.freeze
+  TIMEOUT = 10
 
   def self.find(options)
-    raise ArgumentError.new unless options.is_a?(Hash)
-    if options[:bank_code].empty?
-      raise ArgumentError.new('Option :bank_code is missing!')
-    end
-    if options[:bank_account_number].empty?
-      raise ArgumentError.new('Option :bank_account_number is missing!')
+    raise ArgumentError, 'Options must be a Hash!' unless options.is_a?(Hash)
+
+    bank_code = options[:bank_code].to_s.strip
+    bank_account_number = options[:bank_account_number].to_s.strip
+    raise ArgumentError, 'Option :bank_code is missing!' if bank_code.empty?
+    if bank_account_number.empty?
+      raise ArgumentError, 'Option :bank_account_number is missing!'
     end
 
-    uri = URI(URL)
-    params = {
-      'b' => options[:bank_code],
-      'a' => options[:bank_account_number],
-    }
-    uri.query = URI.encode_www_form(params)
+    response =
+      request(bankCode: bank_code, bankAccountNumber: bank_account_number)
 
-    case response = Net::HTTP.get_response(uri)
+    case response
     when Net::HTTPSuccess
-      hash = JSON.parse(response.body)
-
-      {
-        bank_name: hash['Institutsname'],
-        bic: hash['BIC'],
-        iban: hash['IBAN'],
-        bank_code: hash['BLZ'],
-        bank_account_number: hash['KtoNr'],
-        return_code: hash['RetCode'],
-      }
+      parse(response.body)
     when Net::HTTPNotFound
-      raise ResourceNotFoundError
+      raise ResourceNotFoundError, "Web service not found: #{URL}"
     else
-      raise RuntimeError
+      raise Error, "Web service returned HTTP #{response.code}"
     end
   end
+
+  def self.request(payload)
+    uri = URI(URL)
+
+    Net::HTTP.start(
+      uri.host,
+      uri.port,
+      use_ssl: true,
+      open_timeout: TIMEOUT,
+      read_timeout: TIMEOUT,
+    ) do |http|
+      http.post(
+        uri.path,
+        payload.to_json,
+        'Content-Type' => 'application/json',
+        'Accept' => 'application/json',
+        'User-Agent' => "ibanomat/#{VERSION}",
+      )
+    end
+  end
+  private_class_method :request
+
+  def self.parse(body)
+    hash = JSON.parse(body)
+
+    {
+      bank_name: hash['instituteName'],
+      bic: hash['bic'],
+      iban: hash['iban'],
+      bank_code: hash['bankCode'],
+      bank_account_number: hash['bankAccountNumber'],
+      return_code: hash['returnCode'],
+      message: hash['message'],
+    }
+  rescue JSON::ParserError
+    raise Error, 'Web service returned invalid JSON'
+  end
+  private_class_method :parse
 end
